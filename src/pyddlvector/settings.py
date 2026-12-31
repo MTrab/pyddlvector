@@ -70,6 +70,8 @@ class RobotPreferences:
     clock_24_hour: bool | None
     temp_is_fahrenheit: bool | None
     button_wakeword: int | None
+    default_location: str | None = None
+    time_zone: str | None = None
 
 
 def normalize_master_volume(value: str) -> str:
@@ -259,7 +261,7 @@ async def fetch_robot_preferences(
     *,
     timeout: float | None = None,
 ) -> RobotPreferences:
-    """Read locale, clock format, temperature unit and button wakeword."""
+    """Read robot preferences from the settings jdoc."""
     raw_json = await _fetch_robot_settings_jdoc(client, timeout=timeout)
     try:
         payload = json.loads(raw_json)
@@ -272,6 +274,8 @@ async def fetch_robot_preferences(
     clock_24_hour = payload.get("clock_24_hour")
     temp_is_fahrenheit = payload.get("temp_is_fahrenheit")
     button_wakeword = payload.get("button_wakeword")
+    default_location = payload.get("default_location")
+    time_zone = payload.get("time_zone")
     if type(button_wakeword) is not int or button_wakeword not in protocol.ButtonWakeWord.values():
         button_wakeword = None
 
@@ -280,6 +284,12 @@ async def fetch_robot_preferences(
         clock_24_hour=clock_24_hour if isinstance(clock_24_hour, bool) else None,
         temp_is_fahrenheit=temp_is_fahrenheit if isinstance(temp_is_fahrenheit, bool) else None,
         button_wakeword=button_wakeword,
+        default_location=(
+            default_location
+            if isinstance(default_location, str) and default_location.strip()
+            else None
+        ),
+        time_zone=time_zone if isinstance(time_zone, str) and time_zone.strip() else None,
     )
 
 
@@ -290,6 +300,8 @@ async def update_robot_preferences(
     clock_24_hour: bool | None = None,
     temp_is_fahrenheit: bool | None = None,
     button_wakeword: int | None = None,
+    default_location: str | None = None,
+    time_zone: str | None = None,
     timeout: float | None = None,
 ) -> None:
     """Update only supplied preferences and require acceptance from the robot."""
@@ -313,6 +325,14 @@ async def update_robot_preferences(
         ):
             raise VectorProtocolError("Unsupported button wakeword")
         settings.button_wakeword = button_wakeword
+    if default_location is not None:
+        if not isinstance(default_location, str) or not default_location.strip():
+            raise VectorProtocolError("Default location must be a non-empty string")
+        settings.default_location = default_location.strip()
+    if time_zone is not None:
+        if not isinstance(time_zone, str) or not time_zone.strip():
+            raise VectorProtocolError("Time zone must be a non-empty string")
+        settings.time_zone = time_zone.strip()
     if not settings.ListFields():
         raise VectorProtocolError("No robot preferences supplied")
 
