@@ -62,6 +62,16 @@ class RobotEyeColor:
     custom_saturation: float | None
 
 
+@dataclass(frozen=True, slots=True)
+class RobotPreferences:
+    """Robot preferences; absent or unsupported values are None."""
+
+    locale: str | None
+    clock_24_hour: bool | None
+    temp_is_fahrenheit: bool | None
+    button_wakeword: int | None
+
+
 def normalize_master_volume(value: str) -> str:
     """Normalize a volume option string to canonical lowercase snake_case."""
     normalized = value.strip().lower().replace(" ", "_")
@@ -196,12 +206,11 @@ def _parse_custom_eye_color(payload: dict[str, Any], preset: str) -> RobotEyeCol
     )
 
 
-async def fetch_master_volume(
+async def _fetch_robot_settings_jdoc(
     client: VectorClient[Any],
     *,
     timeout: float | None = None,
 ) -> str:
-    """Fetch current master volume from robot settings jdoc."""
     request = protocol.PullJdocsRequest(jdoc_types=[protocol.ROBOT_SETTINGS])
 
     if hasattr(client.stub, "PullJdocs"):
@@ -218,9 +227,20 @@ async def fetch_master_volume(
     _check_response_status(response, "PullJdocs")
     for named_jdoc in response.named_jdocs:
         if named_jdoc.jdoc_type == protocol.ROBOT_SETTINGS:
-            return _parse_master_volume_from_robot_settings_jdoc(named_jdoc.doc.json_doc)
+            return named_jdoc.doc.json_doc
 
     raise VectorProtocolError("ROBOT_SETTINGS jdoc was not returned by robot")
+
+
+async def fetch_master_volume(
+    client: VectorClient[Any],
+    *,
+    timeout: float | None = None,
+) -> str:
+    """Fetch current master volume from robot settings jdoc."""
+    return _parse_master_volume_from_robot_settings_jdoc(
+        await _fetch_robot_settings_jdoc(client, timeout=timeout)
+    )
 
 
 async def fetch_eye_color(
@@ -229,25 +249,79 @@ async def fetch_eye_color(
     timeout: float | None = None,
 ) -> RobotEyeColor:
     """Fetch current eye color state from robot settings jdoc."""
-    request = protocol.PullJdocsRequest(jdoc_types=[protocol.ROBOT_SETTINGS])
+    return _parse_eye_color_from_robot_settings_jdoc(
+        await _fetch_robot_settings_jdoc(client, timeout=timeout)
+    )
 
-    if hasattr(client.stub, "PullJdocs"):
-        response = await client.rpc("PullJdocs", request, timeout=timeout)
-    else:
-        response = await client.unary_unary(
-            _PULL_JDOCS_PATH,
-            request,
-            request_serializer=protocol.PullJdocsRequest.SerializeToString,
-            response_deserializer=protocol.PullJdocsResponse.FromString,
-            timeout=timeout,
-        )
 
-    _check_response_status(response, "PullJdocs")
-    for named_jdoc in response.named_jdocs:
-        if named_jdoc.jdoc_type == protocol.ROBOT_SETTINGS:
-            return _parse_eye_color_from_robot_settings_jdoc(named_jdoc.doc.json_doc)
+async def fetch_robot_preferences(
+    client: VectorClient[Any],
+    *,
+    timeout: float | None = None,
+) -> RobotPreferences:
+    """Read locale, clock format, temperature unit and button wakeword."""
+    raw_json = await _fetch_robot_settings_jdoc(client, timeout=timeout)
+    try:
+        payload = json.loads(raw_json)
+    except json.JSONDecodeError as err:
+        raise VectorProtocolError("Robot settings jdoc is not valid JSON") from err
+    if not isinstance(payload, dict):
+        raise VectorProtocolError("Robot settings jdoc is not a JSON object")
 
-    raise VectorProtocolError("ROBOT_SETTINGS jdoc was not returned by robot")
+    locale = payload.get("locale")
+    clock_24_hour = payload.get("clock_24_hour")
+    temp_is_fahrenheit = payload.get("temp_is_fahrenheit")
+    button_wakeword = payload.get("button_wakeword")
+    if type(button_wakeword) is not int or button_wakeword not in protocol.ButtonWakeWord.values():
+        button_wakeword = None
+
+    return RobotPreferences(
+        locale=locale if isinstance(locale, str) and locale else None,
+        clock_24_hour=clock_24_hour if isinstance(clock_24_hour, bool) else None,
+        temp_is_fahrenheit=temp_is_fahrenheit if isinstance(temp_is_fahrenheit, bool) else None,
+        button_wakeword=button_wakeword,
+    )
+
+
+async def update_robot_preferences(
+    client: VectorClient[Any],
+    *,
+    locale: str | None = None,
+    clock_24_hour: bool | None = None,
+    temp_is_fahrenheit: bool | None = None,
+    button_wakeword: int | None = None,
+    timeout: float | None = None,
+) -> None:
+    """Update only supplied preferences and require acceptance from the robot."""
+    settings = protocol.RobotSettingsConfig()
+    if locale is not None:
+        if not isinstance(locale, str) or not locale:
+            raise VectorProtocolError("Locale must be a non-empty string")
+        settings.locale = locale
+    if clock_24_hour is not None:
+        if not isinstance(clock_24_hour, bool):
+            raise VectorProtocolError("Clock format must be a boolean")
+        settings.clock_24_hour = clock_24_hour
+    if temp_is_fahrenheit is not None:
+        if not isinstance(temp_is_fahrenheit, bool):
+            raise VectorProtocolError("Temperature unit must be a boolean")
+        settings.temp_is_fahrenheit = temp_is_fahrenheit
+    if button_wakeword is not None:
+        if (
+            type(button_wakeword) is not int
+            or button_wakeword not in protocol.ButtonWakeWord.values()
+        ):
+            raise VectorProtocolError("Unsupported button wakeword")
+        settings.button_wakeword = button_wakeword
+    if not settings.ListFields():
+        raise VectorProtocolError("No robot preferences supplied")
+
+    await _call_update_settings_until_accepted(
+        client,
+        protocol.UpdateSettingsRequest(settings=settings),
+        timeout=timeout,
+        error_prefix="Robot preferences update was not accepted",
+    )
 
 
 async def update_master_volume(

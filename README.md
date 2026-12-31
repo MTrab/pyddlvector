@@ -61,6 +61,7 @@ Imported from `pyddlvector` top-level:
 - `provision_runtime_robot`
 - `fetch_lifetime_statistics`, `parse_lifetime_statistics_jdoc`
 - `fetch_master_volume`, `update_master_volume`, `normalize_master_volume`
+- `RobotPreferences`, `fetch_robot_preferences`, `update_robot_preferences` (locale, clock format, temperature unit and button wakeword)
 - `parse_stimulation_info`
 - `extract_camera_frame`
 - `extract_nav_map_frame`, `iter_nav_map_frames`, `nav_map_robot_pose_from_state`

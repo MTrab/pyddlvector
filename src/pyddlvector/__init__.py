@@ -35,11 +35,14 @@ from .provisioning import (
 )
 from .settings import (
     RobotEyeColor,
+    RobotPreferences,
     fetch_eye_color,
     fetch_master_volume,
+    fetch_robot_preferences,
     update_custom_eye_color,
     update_eye_color_preset,
     update_master_volume,
+    update_robot_preferences,
 )
 from .statistics import RobotStatistics, fetch_lifetime_statistics
 from .stimulation import RobotStimulation, parse_stimulation_info
@@ -74,11 +77,13 @@ __all__ = [
     "fetch_lifetime_statistics",
     "fetch_eye_color",
     "fetch_master_volume",
+    "fetch_robot_preferences",
     "messaging",
     "parse_stimulation_info",
     "provision_runtime_robot",
     "RobotActivityTracker",
     "RobotEyeColor",
+    "RobotPreferences",
     "RobotStimulation",
     "RobotStatistics",
     "RobotTelemetry",
@@ -87,6 +92,7 @@ __all__ = [
     "update_custom_eye_color",
     "update_eye_color_preset",
     "update_master_volume",
+    "update_robot_preferences",
 ]
 
 
