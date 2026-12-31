@@ -66,6 +66,8 @@ async def test_read_robot_preferences(payload, expected) -> None:
     ("field", "value"),
     [
         ("locale", "en-AU"),
+        ("default_location", "San Francisco, California"),
+        ("time_zone", "Europe/London"),
         ("clock_24_hour", True),
         ("clock_24_hour", False),
         ("temp_is_fahrenheit", True),
@@ -93,6 +95,12 @@ async def test_update_only_selected_field(field, value) -> None:
     [
         {},
         {"locale": ""},
+        {"default_location": ""},
+        {"default_location": "   "},
+        {"default_location": 12},
+        {"time_zone": ""},
+        {"time_zone": "\t"},
+        {"time_zone": 12},
         {"clock_24_hour": 0},
         {"temp_is_fahrenheit": "false"},
         {"button_wakeword": 9},
@@ -130,3 +138,43 @@ async def test_busy_preference_retries(monkeypatch) -> None:
     )
     await update_robot_preferences(client, button_wakeword=0)
     assert client.rpc.await_count == 2
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {"default_location": "San Francisco, California", "time_zone": "Europe/London"},
+            RobotPreferences(None, None, None, None, "San Francisco, California", "Europe/London"),
+        ),
+        (
+            {"default_location": " ", "time_zone": 2},
+            RobotPreferences(None, None, None, None),
+        ),
+        (
+            {"default_location": False, "time_zone": " "},
+            RobotPreferences(None, None, None, None),
+        ),
+    ],
+)
+async def test_read_location_and_time_zone(payload, expected) -> None:
+    client = SimpleNamespace(
+        stub=SimpleNamespace(PullJdocs=object()), rpc=AsyncMock(return_value=_jdocs(payload))
+    )
+    assert await fetch_robot_preferences(client) == expected
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("default_location", " San Francisco, California "),
+        ("time_zone", " Europe/London "),
+    ],
+)
+async def test_location_and_timezone_trim_surrounding_whitespace(field, value) -> None:
+    client = SimpleNamespace(rpc=AsyncMock(return_value=protocol.UpdateSettingsResponse()))
+    await update_robot_preferences(client, **{field: value})
+    settings = client.rpc.await_args.args[1].settings
+    assert settings.HasField(field)
+    assert getattr(settings, field) == value.strip()
+    assert len(settings.ListFields()) == 1
