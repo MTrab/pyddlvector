@@ -56,6 +56,7 @@ class VectorClient(Generic[StubT]):
         self._channel_options = channel_options
         self._lifecycle_lock = asyncio.Lock()
         self._control_lock = asyncio.Lock()
+        self._face_management_lock = asyncio.Lock()
         self._motor_stop_unconfirmed = False
         self._channel: grpc.aio.Channel | None = None
         self._stub: StubT | None = None
