@@ -432,7 +432,9 @@ async def test_event_stream_preserves_filter_and_sets_unique_id(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["success", "revoked", "cancelled"])
+@pytest.mark.parametrize(
+    "outcome", ["success", "revoked", "cancelled", "simultaneous", "revoked_before_command"]
+)
 async def test_behavior_control_releases_after_command_or_control_loss(
     monkeypatch: pytest.MonkeyPatch, robot_config: RobotConfig, outcome: str
 ) -> None:
@@ -458,6 +460,8 @@ async def test_behavior_control_releases_after_command_or_control_loss(
                         control_granted_response=protocol.ControlGrantedResponse()
                     )
                 )
+                if outcome == "revoked_before_command":
+                    self.revoke()
             else:
                 self.revoke()
 
@@ -499,9 +503,23 @@ async def test_behavior_control_releases_after_command_or_control_loss(
     command = asyncio.create_task(
         client.run_with_behavior_control("SayText", protocol.SayTextRequest(text="test"))
     )
+    if outcome == "revoked_before_command":
+        with pytest.raises(VectorProtocolError, match="revoked"):
+            await asyncio.wait_for(command, timeout=1.0)
+        assert not command_started.is_set()
+        assert stub.stream.requests == ["control_request", "control_release"]
+        assert stub.stream.closed
+        return
+
     await command_started.wait()
 
-    if outcome == "revoked":
+    if outcome == "simultaneous":
+        # Wake both pending tasks in the same event-loop iteration.
+        command_finished.set()
+        stub.stream.revoke()
+        with pytest.raises(VectorProtocolError, match="revoked"):
+            await command
+    elif outcome == "revoked":
         stub.stream.revoke()
         with pytest.raises(VectorProtocolError, match="revoked"):
             await command
