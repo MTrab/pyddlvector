@@ -4,6 +4,8 @@ import struct
 import zlib
 from types import SimpleNamespace
 
+import pytest
+
 from pyddlvector.navmap import NavMapFrame, extract_nav_map_frame, nav_map_robot_pose_from_state
 
 
@@ -275,3 +277,24 @@ def _decode_png_rgb(data: bytes) -> tuple[int, int, bytes]:
 def _pixel(pixels: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
     index = (y * width + x) * 3
     return (pixels[index], pixels[index + 1], pixels[index + 2])
+
+
+@pytest.mark.parametrize("yaw", [float("nan"), float("inf"), float("-inf")])
+def test_extract_nav_map_frame_ignores_nonfinite_heading(yaw: float) -> None:
+    response = SimpleNamespace(
+        origin_id=7,
+        map_info=SimpleNamespace(
+            root_depth=8,
+            root_size_mm=200.0,
+            root_center_x=0.0,
+            root_center_y=0.0,
+        ),
+        quad_infos=[SimpleNamespace(content=1, depth=8)],
+    )
+    pose = SimpleNamespace(origin_id=7, x_mm=0.0, y_mm=0.0, yaw_rad=yaw)
+    no_heading = SimpleNamespace(origin_id=7, x_mm=0.0, y_mm=0.0, yaw_rad=None)
+    frame = extract_nav_map_frame(response, max_side=64, robot_pose=pose)
+    baseline = extract_nav_map_frame(response, max_side=64, robot_pose=no_heading)
+
+    assert frame is not None
+    assert frame == baseline
