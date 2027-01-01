@@ -506,3 +506,516 @@ async def test_behavior_control_releases_after_command_or_control_loss(
     assert command_stopped.is_set()
     assert stub.stream.requests == ["control_request", "control_release"]
     assert stub.stream.closed
+
+
+def _motor_status(code=protocol.ResponseStatus.REQUEST_PROCESSING):
+    """Use the status returned by the robot gateway for dispatched motor commands."""
+    return protocol.ResponseStatus(code=code)
+
+
+class MotorStream:
+    """Mock the bidirectional BehaviorControl RPC with real protobuf responses."""
+
+    def __init__(self, events: list[str], *, grant: bool = True):
+        self.events = events
+        self.grant = grant
+        self.closed = False
+        self.release_error = None
+        self.responses = asyncio.Queue()
+
+    async def write(self, request: protocol.BehaviorControlRequest):
+        event = request.WhichOneof("request_type")
+        self.events.append(event)
+        if event == "control_request":
+            assert request.control_request.priority == protocol.ControlRequest.DEFAULT
+            if self.grant:
+                self.responses.put_nowait(
+                    protocol.BehaviorControlResponse(
+                        control_granted_response=protocol.ControlGrantedResponse()
+                    )
+                )
+        else:
+            if self.release_error:
+                raise self.release_error
+            self.revoke()
+
+    def revoke(self):
+        self.responses.put_nowait(
+            protocol.BehaviorControlResponse(control_lost_event=protocol.ControlLostResponse())
+        )
+
+    async def read(self):
+        return await self.responses.get()
+
+    async def done_writing(self):
+        self.events.append("done_writing")
+
+    def done(self):
+        return self.closed
+
+    def cancel(self):
+        self.closed = True
+        self.events.append("cancel_stream")
+
+
+class MotorStub(FakeStub):
+    def __init__(self, *, grant=True, command_blocked=False, stop_blocked=False):
+        super().__init__()
+        self.events = []
+        self.stream = MotorStream(self.events, grant=grant)
+        self.command_started = asyncio.Event()
+        self.command_returned = asyncio.Event()
+        self.stop_started = asyncio.Event()
+        self.stop_unblocked = asyncio.Event()
+        self.command_blocked = command_blocked
+        self.command_delay = 0.0
+        self.stop_blocked = stop_blocked
+        self.command_status = _motor_status()
+        self.motor_requests = []
+        self.stop_status = _motor_status()
+        self.command_error = None
+        self.stop_error = None
+
+    def BehaviorControl(self):
+        return self.stream
+
+    async def _command(self, method, response):
+        self.events.append(method)
+        self.command_started.set()
+        try:
+            if self.command_error:
+                raise self.command_error
+            if self.command_blocked:
+                await asyncio.Event().wait()
+            if self.command_delay:
+                await asyncio.sleep(self.command_delay)
+            self.command_returned.set()
+            return response(status=self.command_status)
+        finally:
+            self.events.append("command_finished")
+
+    async def DriveWheels(self, request, *, timeout):
+        assert isinstance(request, protocol.DriveWheelsRequest)
+        self.motor_requests.append(request)
+        return await self._command("DriveWheels", protocol.DriveWheelsResponse)
+
+    async def MoveHead(self, request, *, timeout):
+        assert isinstance(request, protocol.MoveHeadRequest)
+        self.motor_requests.append(request)
+        return await self._command("MoveHead", protocol.MoveHeadResponse)
+
+    async def MoveLift(self, request, *, timeout):
+        assert isinstance(request, protocol.MoveLiftRequest)
+        self.motor_requests.append(request)
+        return await self._command("MoveLift", protocol.MoveLiftResponse)
+
+    async def StopAllMotors(self, request, *, timeout):
+        assert isinstance(request, protocol.StopAllMotorsRequest)
+        self.events.append("StopAllMotors")
+        self.stop_started.set()
+        if self.stop_error:
+            raise self.stop_error
+        if self.stop_blocked:
+            await self.stop_unblocked.wait()
+        return protocol.StopAllMotorsResponse(status=self.stop_status)
+
+
+def _wheel_request(**kwargs):
+    return protocol.DriveWheelsRequest(
+        **{
+            "left_wheel_mmps": 50,
+            "right_wheel_mmps": -50,
+            "left_wheel_mmps2": 200,
+            "right_wheel_mmps2": 200,
+            **kwargs,
+        }
+    )
+
+
+async def _motor_client(monkeypatch, robot_config, **kwargs):
+    _patch_grpc(monkeypatch, FakeChannel())
+    stub = MotorStub(**kwargs)
+    client = VectorClient(robot_config, stub_factory=lambda channel: stub)
+    await client.connect()
+    return client, stub
+
+
+def _assert_motor_cleanup(stub):
+    assert stub.events.count("StopAllMotors") == 1
+    assert stub.events.index("StopAllMotors") < stub.events.index("control_release")
+    assert stub.events[-2:] == ["done_writing", "cancel_stream"]
+    assert stub.stream.closed
+
+
+@pytest.mark.parametrize(
+    ("method", "motor_request", "response_type"),
+    [
+        ("DriveWheels", _wheel_request(), protocol.DriveWheelsResponse),
+        ("MoveHead", protocol.MoveHeadRequest(speed_rad_per_sec=-1), protocol.MoveHeadResponse),
+        ("MoveLift", protocol.MoveLiftRequest(speed_rad_per_sec=1), protocol.MoveLiftResponse),
+    ],
+)
+async def test_motor_pulse_waits_then_stops_before_release(
+    monkeypatch, robot_config, method, motor_request, response_type
+):
+    client, stub = await _motor_client(monkeypatch, robot_config)
+    pulse = asyncio.create_task(client.run_motor_command(method, motor_request, duration=0.05))
+    await stub.command_returned.wait()
+    assert not pulse.done()
+    assert not stub.stop_started.is_set()
+    response = await pulse
+    assert isinstance(response, response_type)
+    assert response.status.code == protocol.ResponseStatus.REQUEST_PROCESSING
+    assert stub.events[:3] == ["control_request", method, "command_finished"]
+    _assert_motor_cleanup(stub)
+
+
+@pytest.mark.parametrize(
+    ("method", "motor_request", "duration", "timeout"),
+    [
+        ("SayText", protocol.SayTextRequest(), 0.1, 0.1),
+        ("MoveHead", protocol.MoveLiftRequest(), 0.1, 0.1),
+        ("DriveWheels", _wheel_request(left_wheel_mmps=51), 0.1, 0.1),
+        ("DriveWheels", _wheel_request(right_wheel_mmps=float("nan")), 0.1, 0.1),
+        ("DriveWheels", _wheel_request(left_wheel_mmps2=0), 0.1, 0.1),
+        ("DriveWheels", _wheel_request(right_wheel_mmps2=201), 0.1, 0.1),
+        ("MoveHead", protocol.MoveHeadRequest(speed_rad_per_sec=float("inf")), 0.1, 0.1),
+        ("MoveLift", protocol.MoveLiftRequest(speed_rad_per_sec=-1.1), 0.1, 0.1),
+        ("DriveWheels", _wheel_request(), 0.049, 0.1),
+        ("DriveWheels", _wheel_request(), 1.01, 0.1),
+        ("DriveWheels", _wheel_request(), float("nan"), 0.1),
+        ("DriveWheels", _wheel_request(), True, 0.1),
+        ("DriveWheels", _wheel_request(), 0.1, float("inf")),
+        ("DriveWheels", _wheel_request(), 0.1, 5),
+    ],
+)
+async def test_motor_invalid_command_never_requests_control(
+    monkeypatch, robot_config, method, motor_request, duration, timeout
+):
+    client, stub = await _motor_client(monkeypatch, robot_config)
+    with pytest.raises(VectorProtocolError):
+        await client.run_motor_command(method, motor_request, duration=duration, timeout=timeout)
+    assert not stub.events
+
+
+async def test_motor_missing_stop_rpc_does_not_move(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config)
+    stub.StopAllMotors = None
+    with pytest.raises(VectorProtocolError, match="StopAllMotors"):
+        await client.run_motor_command("DriveWheels", _wheel_request(), duration=0.05)
+    assert not stub.events
+
+
+async def test_motor_control_grant_timeout_does_not_move(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config, grant=False)
+    with pytest.raises(VectorTimeoutError, match="behavior control"):
+        await client.run_motor_command("DriveWheels", _wheel_request(), duration=0.05, timeout=0.05)
+    assert "DriveWheels" not in stub.events
+    assert "StopAllMotors" not in stub.events
+    assert stub.events == ["control_request", "control_release", "done_writing", "cancel_stream"]
+
+
+@pytest.mark.parametrize("outcome", ["revoked", "eof", "cancelled", "timeout", "error", "rejected"])
+async def test_motor_failure_stops_before_release(monkeypatch, robot_config, outcome):
+    blocked = outcome in {"revoked", "eof", "cancelled", "timeout"}
+    client, stub = await _motor_client(monkeypatch, robot_config, command_blocked=blocked)
+    if outcome == "error":
+        stub.command_error = FakeInternalRpcError()
+    elif outcome == "rejected":
+        stub.command_status = _motor_status(protocol.ResponseStatus.FORBIDDEN)
+    pulse = asyncio.create_task(
+        client.run_motor_command("DriveWheels", _wheel_request(), duration=0.05, timeout=0.05)
+    )
+    await stub.command_started.wait()
+    if outcome == "revoked":
+        stub.stream.revoke()
+        expected = VectorProtocolError
+    elif outcome == "eof":
+        stub.stream.responses.put_nowait(grpc.aio.EOF)
+        expected = VectorConnectionError
+    elif outcome == "cancelled":
+        pulse.cancel()
+        expected = asyncio.CancelledError
+    elif outcome == "timeout":
+        expected = VectorTimeoutError
+    elif outcome == "error":
+        expected = VectorRPCError
+    else:
+        expected = VectorAuthenticationError
+    with pytest.raises(expected):
+        await pulse
+    _assert_motor_cleanup(stub)
+
+
+async def test_motor_control_loss_during_pulse_stops_early(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config)
+    pulse = asyncio.create_task(
+        client.run_motor_command("DriveWheels", _wheel_request(), duration=1, timeout=0.1)
+    )
+    await stub.command_returned.wait()
+    stub.stream.revoke()
+    with pytest.raises(VectorProtocolError, match="revoked"):
+        await asyncio.wait_for(pulse, timeout=0.5)
+    _assert_motor_cleanup(stub)
+
+
+@pytest.mark.parametrize("outcome", ["unacknowledged", "timeout", "disconnected", "cancelled"])
+async def test_stop_failure_reports_uncertain_stop_and_still_releases(
+    monkeypatch, robot_config, outcome
+):
+    client, stub = await _motor_client(monkeypatch, robot_config, stop_blocked=outcome == "timeout")
+    if outcome == "unacknowledged":
+        stub.stop_status = _motor_status(protocol.ResponseStatus.UNKNOWN)
+    elif outcome == "disconnected":
+        stub.stop_error = FakeInternalRpcError()
+    elif outcome == "cancelled":
+        stub.stop_error = asyncio.CancelledError()
+    with pytest.raises(VectorProtocolError, match="not acknowledged; check the robot"):
+        await client.run_motor_command("DriveWheels", _wheel_request(), duration=0.05, timeout=0.05)
+    _assert_motor_cleanup(stub)
+
+
+async def test_motor_double_cancel_waits_for_stop_and_release(monkeypatch, robot_config):
+    client, stub = await _motor_client(
+        monkeypatch, robot_config, command_blocked=True, stop_blocked=True
+    )
+    pulse = asyncio.create_task(
+        client.run_motor_command("DriveWheels", _wheel_request(), duration=0.05)
+    )
+    await stub.command_started.wait()
+    pulse.cancel()
+    await stub.stop_started.wait()
+    pulse.cancel()
+    await asyncio.sleep(0)
+    assert not pulse.done()
+    assert not stub.stream.closed
+    stub.stop_unblocked.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pulse
+    _assert_motor_cleanup(stub)
+
+
+async def test_motor_pulse_is_not_queued_while_control_busy(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config, command_blocked=True)
+    pulse = asyncio.create_task(
+        client.run_motor_command("DriveWheels", _wheel_request(), duration=0.05)
+    )
+    await stub.command_started.wait()
+    with pytest.raises(VectorProtocolError, match="already in use"):
+        await client.run_motor_command("MoveHead", protocol.MoveHeadRequest(), duration=0.05)
+    assert stub.events.count("control_request") == 1
+    pulse.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pulse
+    _assert_motor_cleanup(stub)
+
+
+@pytest.mark.parametrize("outcome", ["ok", "rejected", "timeout"])
+async def test_explicit_stop_never_assumes_control(monkeypatch, robot_config, outcome):
+    client, stub = await _motor_client(monkeypatch, robot_config, stop_blocked=outcome == "timeout")
+    if outcome == "ok":
+        await client.stop_motors(timeout=0.05)
+    else:
+        if outcome == "rejected":
+            stub.stop_status = _motor_status(protocol.ResponseStatus.FORBIDDEN)
+        with pytest.raises(VectorProtocolError, match="not acknowledged"):
+            await client.stop_motors(timeout=0.05)
+    assert stub.events == ["StopAllMotors"]
+
+
+@pytest.mark.parametrize(
+    ("helper", "kwargs", "expected_request"),
+    [
+        (
+            "drive_wheels_for",
+            {"left_wheel_mmps": 50, "right_wheel_mmps": -35},
+            _wheel_request(right_wheel_mmps=-35),
+        ),
+        (
+            "move_head_for",
+            {"speed_rad_per_sec": -0.75},
+            protocol.MoveHeadRequest(speed_rad_per_sec=-0.75),
+        ),
+        (
+            "move_lift_for",
+            {"speed_rad_per_sec": 0.5},
+            protocol.MoveLiftRequest(speed_rad_per_sec=0.5),
+        ),
+    ],
+)
+async def test_public_motor_helpers_build_safe_protobuf(
+    monkeypatch, robot_config, helper, kwargs, expected_request
+):
+    client, stub = await _motor_client(monkeypatch, robot_config)
+    await getattr(client, helper)(**kwargs, duration=0.05, timeout=0.1)
+    assert stub.motor_requests == [expected_request]
+    _assert_motor_cleanup(stub)
+
+
+@pytest.mark.parametrize("speed", [True, "0.5", None, float("nan"), 1.00000001])
+@pytest.mark.parametrize("helper", ["move_head_for", "move_lift_for"])
+async def test_public_head_and_lift_helpers_validate_before_protobuf_coercion(
+    monkeypatch, robot_config, speed, helper
+):
+    client, stub = await _motor_client(monkeypatch, robot_config)
+    with pytest.raises(VectorProtocolError):
+        await getattr(client, helper)(speed_rad_per_sec=speed, duration=0.05)
+    assert not stub.events
+
+
+@pytest.mark.parametrize("speed", [True, "40", None, float("inf"), 50.00000001])
+async def test_public_wheel_helper_validates_before_protobuf_coercion(
+    monkeypatch, robot_config, speed
+):
+    client, stub = await _motor_client(monkeypatch, robot_config)
+    with pytest.raises(VectorProtocolError):
+        await client.drive_wheels_for(left_wheel_mmps=speed, right_wheel_mmps=0, duration=0.05)
+    assert not stub.events
+
+
+async def test_motor_request_cannot_be_mutated_after_validation(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config, grant=False)
+    motor_request = _wheel_request()
+    pulse = asyncio.create_task(
+        client.run_motor_command("DriveWheels", motor_request, duration=0.05)
+    )
+    await asyncio.sleep(0)
+    motor_request.left_wheel_mmps = 500
+    stub.stream.responses.put_nowait(
+        protocol.BehaviorControlResponse(control_granted_response=protocol.ControlGrantedResponse())
+    )
+    await pulse
+    assert stub.motor_requests == [_wheel_request()]
+    _assert_motor_cleanup(stub)
+
+
+async def test_failed_motor_stop_blocks_new_motion_until_explicit_stop(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config)
+    assert not client.motor_stop_unacknowledged
+    stub.stop_status = _motor_status(protocol.ResponseStatus.UNKNOWN)
+    with pytest.raises(VectorProtocolError, match="not acknowledged"):
+        await client.drive_wheels_for(left_wheel_mmps=10, right_wheel_mmps=10, duration=0.05)
+    assert client.motor_stop_unacknowledged
+    with pytest.raises(VectorProtocolError, match="Previous motor stop"):
+        await client.move_head_for(speed_rad_per_sec=0.5, duration=0.05)
+    assert stub.events.count("control_request") == 1
+    stub.stop_status = _motor_status()
+    await client.stop_motors()
+    assert not client.motor_stop_unacknowledged
+    stub.stream = MotorStream(stub.events)
+    await client.move_head_for(speed_rad_per_sec=0.5, duration=0.05)
+    assert stub.events.count("control_request") == 2
+
+
+async def test_motor_control_denied_never_sends_motion(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config, grant=False)
+    stub.stream.revoke()
+    with pytest.raises(VectorProtocolError, match="did not grant"):
+        await client.drive_wheels_for(left_wheel_mmps=10, right_wheel_mmps=10, duration=0.05)
+    assert stub.events == ["control_request", "control_release", "done_writing", "cancel_stream"]
+
+
+async def test_motor_control_loss_before_command_does_not_move(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config, grant=False)
+    stub.stream.responses.put_nowait(
+        protocol.BehaviorControlResponse(control_granted_response=protocol.ControlGrantedResponse())
+    )
+    stub.stream.revoke()
+    with pytest.raises(VectorProtocolError, match="revoked"):
+        await client.drive_wheels_for(left_wheel_mmps=10, right_wheel_mmps=10, duration=0.05)
+    assert stub.events == ["control_request", "control_release", "done_writing", "cancel_stream"]
+
+
+@pytest.mark.parametrize("grant", [False, True])
+async def test_explicit_stop_rejects_active_control_before_or_during_motion(
+    monkeypatch, robot_config, grant
+):
+    client, stub = await _motor_client(monkeypatch, robot_config, grant=grant, command_blocked=True)
+    pulse = asyncio.create_task(
+        client.drive_wheels_for(left_wheel_mmps=10, right_wheel_mmps=10, duration=0.05)
+    )
+    if grant:
+        await stub.command_started.wait()
+    else:
+        await asyncio.sleep(0)
+        assert stub.events == ["control_request"]
+
+    with pytest.raises(VectorProtocolError, match="cancel and await the active command"):
+        await client.stop_motors()
+    assert not stub.stop_started.is_set()
+
+    pulse.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pulse
+    if grant:
+        _assert_motor_cleanup(stub)
+    else:
+        assert not stub.motor_requests
+        assert stub.stream.closed
+        assert not stub.stop_started.is_set()
+
+    await client.stop_motors()
+    assert stub.stop_started.is_set()
+
+
+async def test_explicit_stop_blocks_new_motion_until_acknowledged(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config, stop_blocked=True)
+    stop = asyncio.create_task(client.stop_motors())
+    await stub.stop_started.wait()
+    with pytest.raises(VectorProtocolError, match="motor stop was not acknowledged"):
+        await client.drive_wheels_for(left_wheel_mmps=10, right_wheel_mmps=10, duration=0.05)
+    assert stub.events == ["StopAllMotors"]
+    stub.stop_unblocked.set()
+    await stop
+    assert not client.motor_stop_unacknowledged
+    await client.move_head_for(speed_rad_per_sec=0.5, duration=0.05)
+    assert stub.events.count("control_request") == 1
+
+
+@pytest.mark.parametrize("stop_acknowledged", [False, True])
+async def test_release_rpc_failure_does_not_clear_unacknowledged_stop(
+    monkeypatch, robot_config, stop_acknowledged
+):
+    client, stub = await _motor_client(monkeypatch, robot_config)
+    stub.stream.release_error = FakeInternalRpcError()
+    if not stop_acknowledged:
+        stub.stop_status = _motor_status(protocol.ResponseStatus.UNKNOWN)
+        with pytest.raises(VectorProtocolError, match="StopAllMotors was not acknowledged"):
+            await client.move_head_for(speed_rad_per_sec=0.5, duration=0.05)
+    else:
+        await client.move_head_for(speed_rad_per_sec=0.5, duration=0.05)
+
+    assert stub.events[-3:] == ["StopAllMotors", "control_release", "cancel_stream"]
+    assert stub.stream.closed
+    assert client.motor_stop_unacknowledged is not stop_acknowledged
+
+
+async def test_motor_pulse_deadline_bounds_unacknowledged_rpc(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config, command_blocked=True)
+    pulse = asyncio.create_task(
+        client.drive_wheels_for(left_wheel_mmps=10, right_wheel_mmps=10, duration=0.05, timeout=1)
+    )
+    await stub.command_started.wait()
+    # A missing acknowledgement cannot extend a short pulse to the RPC timeout.
+    await asyncio.wait_for(stub.stop_started.wait(), timeout=0.5)
+    with pytest.raises(VectorTimeoutError, match="timed out"):
+        await pulse
+    _assert_motor_cleanup(stub)
+
+
+async def test_motor_acknowledgement_time_is_deducted_from_pulse(monkeypatch, robot_config):
+    client, stub = await _motor_client(monkeypatch, robot_config)
+    stub.command_delay = 0.03
+    wait_timeouts = []
+    wait = asyncio.wait
+
+    async def tracked_wait(tasks, **kwargs):
+        wait_timeouts.append(kwargs.get("timeout"))
+        return await wait(tasks, **kwargs)
+
+    monkeypatch.setattr("pyddlvector.client.asyncio.wait", tracked_wait)
+    await client.drive_wheels_for(left_wheel_mmps=10, right_wheel_mmps=10, duration=0.15, timeout=1)
+    # First wait is for the RPC or control loss; second is the remaining pulse.
+    assert 0 < wait_timeouts[0] <= 0.15
+    assert 0 < wait_timeouts[1] < wait_timeouts[0] - 0.02
+    _assert_motor_cleanup(stub)
