@@ -1426,6 +1426,61 @@ async def test_enrollment_task_cancellation_cancels(face_client, monkeypatch):
     assert face_client.stub.calls[-1][0] == "cancel"
 
 
+@pytest.mark.parametrize("cleanup_times_out", [False, True])
+async def test_enrollment_repeated_cancellation_keeps_mutation_lock(
+    face_client, monkeypatch, cleanup_times_out
+):
+    started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    face_client.stub.faces = {7: "Original"}
+
+    async def stalled(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    async def cancel_enrollment(*args, **kwargs):
+        cleanup_started.set()
+        try:
+            await release_cleanup.wait()
+            return protocol.CancelFaceEnrollmentResponse(status=face_client.stub.status)
+        finally:
+            cleanup_finished.set()
+
+    monkeypatch.setattr(face_client.stub, "EnrollFace", stalled)
+    monkeypatch.setattr(face_client.stub, "CancelFaceEnrollment", cancel_enrollment)
+    monkeypatch.setattr("pyddlvector.faces._CANCEL_TIMEOUT", 0.1)
+    enrollment = asyncio.create_task(enroll_face(face_client, "Example"))
+    rename = None
+    try:
+        await started.wait()
+        enrollment.cancel()
+        await cleanup_started.wait()
+        enrollment.cancel()
+        rename = asyncio.create_task(rename_enrolled_face(face_client, 7, "New"))
+        await asyncio.sleep(0)
+        assert not enrollment.done()
+        assert not cleanup_finished.is_set()
+        assert not rename.done()
+        assert face_client._face_management_lock.locked()
+        assert face_client.stub.faces == {7: "Original"}
+        if not cleanup_times_out:
+            release_cleanup.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(enrollment, timeout=1.0)
+        assert cleanup_finished.is_set()
+        await asyncio.wait_for(rename, timeout=1.0)
+        assert face_client.stub.faces == {7: "New"}
+    finally:
+        release_cleanup.set()
+        if rename is not None:
+            rename.cancel()
+            await asyncio.gather(rename, return_exceptions=True)
+        enrollment.cancel()
+        await asyncio.gather(enrollment, return_exceptions=True)
+
+
 async def test_enrollment_serializes_mutations(face_client):
     face_client.stub.faces = {7: "Original"}
     results = await asyncio.gather(
