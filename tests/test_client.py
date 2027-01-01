@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import aclosing
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,7 @@ from typing import Any
 import grpc
 import pytest
 
+from pyddlvector import delete_photo, fetch_photo_ids
 from pyddlvector.client import VectorClient
 from pyddlvector.config import RobotConfig
 from pyddlvector.exceptions import (
@@ -1019,3 +1021,144 @@ async def test_motor_acknowledgement_time_is_deducted_from_pulse(monkeypatch, ro
     assert 0 < wait_timeouts[0] <= 0.15
     assert 0 < wait_timeouts[1] < wait_timeouts[0] - 0.02
     _assert_motor_cleanup(stub)
+
+
+class FakePhotoStub(FakeStub):
+    def __init__(self) -> None:
+        super().__init__()
+        self.photo_response = protocol.PhotosInfoResponse(
+            status=protocol.ResponseStatus(code=protocol.ResponseStatus.OK)
+        )
+        self.delete_response = protocol.DeletePhotoResponse(
+            status=protocol.ResponseStatus(code=protocol.ResponseStatus.RESPONSE_RECEIVED),
+            success=True,
+        )
+        self.photo_requests: list[tuple[protocol.PhotosInfoRequest, float | None]] = []
+        self.delete_requests: list[tuple[protocol.DeletePhotoRequest, float | None]] = []
+
+    async def PhotosInfo(
+        self, request: protocol.PhotosInfoRequest, *, timeout: float | None = None
+    ) -> protocol.PhotosInfoResponse:
+        self.photo_requests.append((request, timeout))
+        return self.photo_response
+
+    async def DeletePhoto(
+        self, request: protocol.DeletePhotoRequest, *, timeout: float | None = None
+    ) -> protocol.DeletePhotoResponse:
+        self.delete_requests.append((request, timeout))
+        return self.delete_response
+
+
+@pytest.fixture
+async def photo_client(
+    monkeypatch: pytest.MonkeyPatch, robot_config: RobotConfig
+) -> AsyncIterator[VectorClient[FakePhotoStub]]:
+    _patch_grpc(monkeypatch, FakeChannel())
+    client = VectorClient(robot_config, stub_factory=lambda channel: FakePhotoStub())
+    await client.connect()
+    yield client
+    await client.disconnect()
+
+
+@pytest.mark.parametrize("ids", [(), (0, 7, 0xFFFFFFFF)])
+async def test_fetch_photo_ids(photo_client, ids) -> None:
+    photo_client.stub.photo_response.photo_infos.extend(
+        protocol.PhotoInfo(photo_id=photo_id) for photo_id in ids
+    )
+
+    assert await fetch_photo_ids(photo_client, timeout=2.5) == ids
+    assert photo_client.stub.photo_requests == [(protocol.PhotosInfoRequest(), 2.5)]
+    assert not photo_client.stub.delete_requests
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        protocol.ResponseStatus.RESPONSE_RECEIVED,
+        protocol.ResponseStatus.OK,
+    ],
+)
+@pytest.mark.parametrize("photo_id", [0, 42, 0xFFFFFFFF])
+async def test_delete_photo(photo_client, status, photo_id) -> None:
+    photo_client.stub.delete_response.status.code = status
+
+    assert await delete_photo(photo_client, photo_id, timeout=3.0) is None
+    assert photo_client.stub.delete_requests == [
+        (protocol.DeletePhotoRequest(photo_id=photo_id), 3.0)
+    ]
+
+
+@pytest.mark.parametrize("photo_id", [-1, 0x100000000, True, 1.0, "1"])
+async def test_delete_photo_invalid_id(photo_client, photo_id) -> None:
+    with pytest.raises(VectorProtocolError, match="unsigned 32-bit"):
+        await delete_photo(photo_client, photo_id)
+    assert not photo_client.stub.delete_requests
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        protocol.ResponseStatus.UNKNOWN,
+        protocol.ResponseStatus.REQUEST_PROCESSING,
+        protocol.ResponseStatus.NOT_FOUND,
+        protocol.ResponseStatus.ERROR_UPDATE_IN_PROGRESS,
+    ],
+)
+async def test_photo_operations_reject_incomplete_or_failed_status(photo_client, status) -> None:
+    photo_client.stub.photo_response.status.code = status
+    photo_client.stub.delete_response.status.code = status
+    with pytest.raises(VectorProtocolError, match="PhotosInfo"):
+        await fetch_photo_ids(photo_client)
+    with pytest.raises(VectorProtocolError, match="DeletePhoto"):
+        await delete_photo(photo_client, 42)
+
+
+async def test_photo_operations_reject_forbidden_status(photo_client) -> None:
+    photo_client.stub.photo_response.status.code = protocol.ResponseStatus.FORBIDDEN
+    photo_client.stub.delete_response.status.code = protocol.ResponseStatus.FORBIDDEN
+    with pytest.raises(VectorAuthenticationError, match="PhotosInfo"):
+        await fetch_photo_ids(photo_client)
+    with pytest.raises(VectorAuthenticationError, match="DeletePhoto"):
+        await delete_photo(photo_client, 42)
+
+
+async def test_delete_photo_rejects_unsuccessful_response(photo_client) -> None:
+    photo_client.stub.delete_response.success = False
+    with pytest.raises(VectorProtocolError, match="could not delete photo 42"):
+        await delete_photo(photo_client, 42)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan"), True, "2", None])
+async def test_photo_operations_require_valid_timeout(photo_client, timeout) -> None:
+    with pytest.raises(VectorProtocolError, match="positive finite"):
+        await fetch_photo_ids(photo_client, timeout=timeout)
+    with pytest.raises(VectorProtocolError, match="positive finite"):
+        await delete_photo(photo_client, 42, timeout=timeout)
+    assert not photo_client.stub.photo_requests
+    assert not photo_client.stub.delete_requests
+
+
+@pytest.mark.parametrize("method", ["PhotosInfo", "DeletePhoto"])
+async def test_photo_operations_time_out(photo_client, monkeypatch, method) -> None:
+    async def stalled(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(photo_client.stub, method, stalled)
+    with pytest.raises(VectorTimeoutError, match=method):
+        if method == "PhotosInfo":
+            await fetch_photo_ids(photo_client, timeout=0.01)
+        else:
+            await delete_photo(photo_client, 42, timeout=0.01)
+
+
+@pytest.mark.parametrize("method", ["PhotosInfo", "DeletePhoto"])
+async def test_photo_operations_raise_rpc_errors(photo_client, monkeypatch, method) -> None:
+    async def fails(*args, **kwargs):
+        raise FakeInternalRpcError()
+
+    monkeypatch.setattr(photo_client.stub, method, fails)
+    with pytest.raises(VectorRPCError, match=method):
+        if method == "PhotosInfo":
+            await fetch_photo_ids(photo_client)
+        else:
+            await delete_photo(photo_client, 42)
