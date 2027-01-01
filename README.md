@@ -163,6 +163,24 @@ print(len(photo_ids))
 Both helpers have a finite timeout (10 seconds by default) and raise a
 `VectorError` on an unsuccessful RPC, including when a deletion is not confirmed.
 
+### Face enrollment management
+
+`fetch_enrolled_faces(client)` lists enrollment IDs and names without
+downloading images or face templates. `rename_enrolled_face(client, face_id,
+new_name)` and `delete_enrolled_face(client, face_id)` verify changes by
+reading the list again. Names must be unique (case-insensitive).
+
+`enroll_face(client, name)` uses the documented SetFaceToEnroll and EnrollFace
+RPCs (firmware v1.7 or later). Only start enrollment with the person's consent
+and when that person is the only one in view. The robot stores the enrollment
+locally; the helper does not retrieve any face images or templates.
+
+Enrollment succeeds only after the robot reports completion and the requested
+name appears in the list. The operation has a 60-second default timeout;
+the other helpers default to 10 seconds. An interrupted or unsuccessful
+enrollment attempts cancellation for up to two additional seconds. If an RPC
+fails or a change cannot be confirmed, check the robot's records before retrying.
+
 ### Named RPC helpers
 
 `client.api` provides one helper per RPC in the bundled service. Helper names,

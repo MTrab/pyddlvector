@@ -17,6 +17,13 @@ from .exceptions import (
     VectorRPCError,
     VectorTimeoutError,
 )
+from .faces import (
+    EnrolledFace,
+    delete_enrolled_face,
+    enroll_face,
+    fetch_enrolled_faces,
+    rename_enrolled_face,
+)
 from .fleet import VectorFleet
 from .navmap import (
     NavMapFrame,
@@ -58,7 +65,10 @@ __all__ = [
     "NavMapFrame",
     "NavMapRobotPose",
     "describe_robot_activity",
+    "delete_enrolled_face",
     "delete_photo",
+    "EnrolledFace",
+    "enroll_face",
     "VectorAuthenticationError",
     "VectorConfigurationError",
     "VectorConnectionError",
@@ -77,6 +87,7 @@ __all__ = [
     "nav_map_robot_pose_from_state",
     "fetch_official_session_token",
     "fetch_lifetime_statistics",
+    "fetch_enrolled_faces",
     "fetch_photo_ids",
     "fetch_eye_color",
     "fetch_master_volume",
@@ -92,6 +103,7 @@ __all__ = [
     "RobotTelemetry",
     "TelemetryFilter",
     "extract_robot_telemetry",
+    "rename_enrolled_face",
     "update_custom_eye_color",
     "update_eye_color_preset",
     "update_master_volume",

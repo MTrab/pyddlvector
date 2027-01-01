@@ -9,7 +9,15 @@ from typing import Any
 import grpc
 import pytest
 
-from pyddlvector import delete_photo, fetch_photo_ids
+from pyddlvector import (
+    EnrolledFace,
+    delete_enrolled_face,
+    delete_photo,
+    enroll_face,
+    fetch_enrolled_faces,
+    fetch_photo_ids,
+    rename_enrolled_face,
+)
 from pyddlvector.client import VectorClient
 from pyddlvector.config import RobotConfig
 from pyddlvector.exceptions import (
@@ -1162,3 +1170,251 @@ async def test_photo_operations_raise_rpc_errors(photo_client, monkeypatch, meth
             await fetch_photo_ids(photo_client)
         else:
             await delete_photo(photo_client, 42)
+
+
+class FakeFaceStub(FakeStub):
+    def __init__(self) -> None:
+        super().__init__()
+        self.faces: dict[int, str] = {}
+        self.calls: list[tuple[str, Any, float | None]] = []
+        self.status = protocol.ResponseStatus(code=protocol.ResponseStatus.OK)
+        self.behavior_result = protocol.BEHAVIOR_COMPLETE_STATE
+        self.pending_name = ""
+        self.apply_mutation = True
+
+    async def RequestEnrolledNames(self, request, *, timeout=None):
+        self.calls.append(("list", request, timeout))
+        return protocol.RequestEnrolledNamesResponse(
+            status=self.status,
+            faces=[
+                protocol.LoadedKnownFace(face_id=face_id, name=name)
+                for face_id, name in self.faces.items()
+            ],
+        )
+
+    async def UpdateEnrolledFaceByID(self, request, *, timeout=None):
+        self.calls.append(("rename", request, timeout))
+        if self.apply_mutation and self.faces[request.face_id] == request.old_name:
+            self.faces[request.face_id] = request.new_name
+        return protocol.UpdateEnrolledFaceByIDResponse(status=self.status)
+
+    async def EraseEnrolledFaceByID(self, request, *, timeout=None):
+        self.calls.append(("delete", request, timeout))
+        if self.apply_mutation:
+            self.faces.pop(request.face_id)
+        return protocol.EraseEnrolledFaceByIDResponse(status=self.status)
+
+    async def SetFaceToEnroll(self, request, *, timeout=None):
+        self.calls.append(("prepare", request, timeout))
+        self.pending_name = request.name
+        return protocol.SetFaceToEnrollResponse(status=self.status)
+
+    async def EnrollFace(self, request, *, timeout=None):
+        self.calls.append(("enroll", request, timeout))
+        if self.apply_mutation and self.behavior_result == protocol.BEHAVIOR_COMPLETE_STATE:
+            self.faces[42] = self.pending_name
+        return protocol.EnrollFaceResponse(status=self.status, result=self.behavior_result)
+
+    async def CancelFaceEnrollment(self, request, *, timeout=None):
+        self.calls.append(("cancel", request, timeout))
+        return protocol.CancelFaceEnrollmentResponse(status=self.status)
+
+
+@pytest.fixture
+async def face_client(
+    monkeypatch: pytest.MonkeyPatch, robot_config: RobotConfig
+) -> AsyncIterator[VectorClient[FakeFaceStub]]:
+    _patch_grpc(monkeypatch, FakeChannel())
+    client = VectorClient(robot_config, stub_factory=lambda channel: FakeFaceStub())
+    await client.connect()
+    yield client
+    await client.disconnect()
+
+
+async def test_fetch_enrolled_faces(face_client):
+    assert await fetch_enrolled_faces(face_client) == ()
+    face_client.stub.faces = {7: "Example", 9: "Other"}
+    assert await fetch_enrolled_faces(face_client, timeout=2.5) == (
+        EnrolledFace(7, "Example"),
+        EnrolledFace(9, "Other"),
+    )
+    assert face_client.stub.calls[-1] == ("list", protocol.RequestEnrolledNamesRequest(), 2.5)
+
+
+async def test_rename_enrolled_face(face_client):
+    face_client.stub.faces = {7: "Example"}
+    await rename_enrolled_face(face_client, 7, "Updated", timeout=3.0)
+    assert face_client.stub.calls == [
+        ("list", protocol.RequestEnrolledNamesRequest(), 3.0),
+        (
+            "rename",
+            protocol.UpdateEnrolledFaceByIDRequest(
+                face_id=7, old_name="Example", new_name="Updated"
+            ),
+            3.0,
+        ),
+        ("list", protocol.RequestEnrolledNamesRequest(), 3.0),
+    ]
+    assert face_client.stub.faces == {7: "Updated"}
+
+
+async def test_delete_enrolled_face(face_client):
+    face_client.stub.faces = {7: "Example", 9: "Other"}
+    await delete_enrolled_face(face_client, 7)
+    assert face_client.stub.calls[1][1] == protocol.EraseEnrolledFaceByIDRequest(face_id=7)
+    assert [call[0] for call in face_client.stub.calls] == ["list", "delete", "list"]
+    assert face_client.stub.faces == {9: "Other"}
+
+
+async def test_enroll_face(face_client):
+    await enroll_face(face_client, "Example")
+    assert face_client.stub.calls[1] == (
+        "prepare",
+        protocol.SetFaceToEnrollRequest(
+            name="Example",
+            observed_id=0,
+            save_id=0,
+            save_to_robot=True,
+            say_name=False,
+            use_music=False,
+        ),
+        60.0,
+    )
+    assert face_client.stub.calls[2] == ("enroll", protocol.EnrollFaceRequest(), 60.0)
+    assert [call[0] for call in face_client.stub.calls] == ["list", "prepare", "enroll", "list"]
+
+
+@pytest.mark.parametrize("face_id", [0, -1, 0x80000000, True, 1.0, "1"])
+async def test_face_invalid_ids(face_client, face_id):
+    with pytest.raises(VectorProtocolError, match="positive 32-bit"):
+        await rename_enrolled_face(face_client, face_id, "New")
+    with pytest.raises(VectorProtocolError, match="positive 32-bit"):
+        await delete_enrolled_face(face_client, face_id)
+    assert not face_client.stub.calls
+
+
+@pytest.mark.parametrize("name", ["", " ", " leading", "trailing ", "a\nb", None, 1])
+async def test_face_invalid_names(face_client, name):
+    with pytest.raises(VectorProtocolError, match="Face name"):
+        await rename_enrolled_face(face_client, 7, name)
+    with pytest.raises(VectorProtocolError, match="Face name"):
+        await enroll_face(face_client, name)
+    assert not face_client.stub.calls
+
+
+async def test_unknown_face_and_name_conflicts(face_client):
+    face_client.stub.faces = {7: "Example", 9: "Other"}
+    with pytest.raises(VectorProtocolError, match="not enrolled"):
+        await delete_enrolled_face(face_client, 8)
+    with pytest.raises(VectorProtocolError, match="not enrolled"):
+        await rename_enrolled_face(face_client, 8, "New")
+    with pytest.raises(VectorProtocolError, match="already enrolled"):
+        await rename_enrolled_face(face_client, 7, "other")
+    with pytest.raises(VectorProtocolError, match="already enrolled"):
+        await enroll_face(face_client, "example")
+    assert all(call[0] == "list" for call in face_client.stub.calls)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        protocol.ResponseStatus.UNKNOWN,
+        protocol.ResponseStatus.REQUEST_PROCESSING,
+        protocol.ResponseStatus.NOT_FOUND,
+        protocol.ResponseStatus.ERROR_UPDATE_IN_PROGRESS,
+    ],
+)
+async def test_enrolled_list_bad_status(face_client, status):
+    face_client.stub.status.code = status
+    with pytest.raises(VectorProtocolError, match="RequestEnrolledNames"):
+        await fetch_enrolled_faces(face_client)
+
+
+async def test_enrolled_list_forbidden(face_client):
+    face_client.stub.status.code = protocol.ResponseStatus.FORBIDDEN
+    with pytest.raises(VectorAuthenticationError, match="RequestEnrolledNames"):
+        await fetch_enrolled_faces(face_client)
+
+
+async def test_enrolled_list_rpc_error(face_client, monkeypatch):
+    async def fails(*args, **kwargs):
+        raise FakeInternalRpcError()
+
+    monkeypatch.setattr(face_client.stub, "RequestEnrolledNames", fails)
+    with pytest.raises(VectorRPCError, match="RequestEnrolledNames"):
+        await fetch_enrolled_faces(face_client)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan"), True, "2", None])
+async def test_invalid_face_timeout(face_client, timeout):
+    with pytest.raises(VectorProtocolError, match="positive finite"):
+        await fetch_enrolled_faces(face_client, timeout=timeout)
+    with pytest.raises(VectorProtocolError, match="positive finite"):
+        await rename_enrolled_face(face_client, 7, "New", timeout=timeout)
+    with pytest.raises(VectorProtocolError, match="positive finite"):
+        await delete_enrolled_face(face_client, 7, timeout=timeout)
+    with pytest.raises(VectorProtocolError, match="positive finite"):
+        await enroll_face(face_client, "New", timeout=timeout)
+    assert not face_client.stub.calls
+
+
+@pytest.mark.parametrize("operation", ["rename", "delete", "enroll"])
+async def test_face_change_must_be_confirmed(face_client, operation):
+    face_client.stub.faces = {7: "Example"}
+    face_client.stub.apply_mutation = False
+    with pytest.raises(VectorTimeoutError, match="confirming"):
+        if operation == "rename":
+            await rename_enrolled_face(face_client, 7, "New", timeout=0.01)
+        elif operation == "delete":
+            await delete_enrolled_face(face_client, 7, timeout=0.01)
+        else:
+            await enroll_face(face_client, "New", timeout=0.01)
+    assert sum(call[0] == operation for call in face_client.stub.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "result", [protocol.BEHAVIOR_INVALID_STATE, protocol.BEHAVIOR_WONT_ACTIVATE_STATE]
+)
+async def test_enrollment_behavior_failure_cancels(face_client, result):
+    face_client.stub.behavior_result = result
+    with pytest.raises(VectorProtocolError, match="did not complete face enrollment"):
+        await enroll_face(face_client, "Example")
+    assert face_client.stub.calls[-1] == ("cancel", protocol.CancelFaceEnrollmentRequest(), 2.0)
+
+
+async def test_enrollment_timeout_cancels(face_client, monkeypatch):
+    async def stalled(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(face_client.stub, "EnrollFace", stalled)
+    with pytest.raises(VectorTimeoutError, match="face enrollment"):
+        await enroll_face(face_client, "Example", timeout=0.01)
+    assert face_client.stub.calls[-1][0] == "cancel"
+
+
+async def test_enrollment_task_cancellation_cancels(face_client, monkeypatch):
+    started = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(face_client.stub, "EnrollFace", stalled)
+    task = asyncio.create_task(enroll_face(face_client, "Example"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert face_client.stub.calls[-1][0] == "cancel"
+
+
+async def test_enrollment_serializes_mutations(face_client):
+    face_client.stub.faces = {7: "Original"}
+    results = await asyncio.gather(
+        rename_enrolled_face(face_client, 7, "Example"),
+        enroll_face(face_client, "Example"),
+        return_exceptions=True,
+    )
+    assert results[0] is None
+    assert isinstance(results[1], VectorProtocolError)
+    assert all(call[0] not in ("prepare", "enroll") for call in face_client.stub.calls)
