@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any
 
 
@@ -43,6 +43,9 @@ class TelemetryFilter:
         now_monotonic: float | None = None,
     ) -> RobotTelemetry | None:
         """Return filtered telemetry when publish criteria are met, otherwise None."""
+        if any(not math.isfinite(getattr(telemetry, field.name)) for field in fields(telemetry)):
+            return None
+
         now_value = time.monotonic() if now_monotonic is None else now_monotonic
         quantized = self.quantize(telemetry)
 
@@ -121,6 +124,9 @@ def _quaternion_to_euler_rad(
     q3: float,
 ) -> tuple[float, float, float]:
     # q0/q1/q2/q3 are w/x/y/z in Vector's PoseStruct.
+    if not all(math.isfinite(component) for component in (q0, q1, q2, q3)):
+        return math.nan, math.nan, math.nan
+
     sinr_cosp = 2.0 * (q0 * q1 + q2 * q3)
     cosr_cosp = 1.0 - 2.0 * (q1 * q1 + q2 * q2)
     roll = math.atan2(sinr_cosp, cosr_cosp)

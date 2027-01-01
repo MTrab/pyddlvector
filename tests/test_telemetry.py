@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from pyddlvector.messaging import protocol
 from pyddlvector.telemetry import RobotTelemetry, TelemetryFilter, extract_robot_telemetry
 
 
@@ -127,3 +128,60 @@ def test_telemetry_filter_reset() -> None:
 
 def pytest_approx(value: float):
     return pytest.approx(value, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "pose.q0",
+        "pose.q1",
+        "pose.q2",
+        "pose.q3",
+        "pose_angle_rad",
+        "pose_pitch_rad",
+        "lift_height_mm",
+        "accel.x",
+        "accel.y",
+        "accel.z",
+        "gyro.x",
+        "gyro.y",
+        "gyro.z",
+    ],
+)
+@pytest.mark.parametrize("invalid", [math.nan, math.inf, -math.inf])
+def test_telemetry_filter_skips_nonfinite_robot_state(field: str, invalid: float) -> None:
+    filter_ = TelemetryFilter(min_update_interval_seconds=1.0)
+    state = protocol.RobotState(pose=protocol.PoseStruct(q0=1.0))
+    invalid_state = protocol.RobotState()
+    invalid_state.CopyFrom(state)
+
+    if "." in field:
+        message, name = field.split(".")
+        setattr(getattr(invalid_state, message), name, invalid)
+    else:
+        setattr(invalid_state, field, invalid)
+
+    # Protobuf float fields accept NaN and infinity, including on the wire.
+    bad_sample = extract_robot_telemetry(
+        protocol.RobotState.FromString(invalid_state.SerializeToString())
+    )
+    good_sample = extract_robot_telemetry(state)
+
+    assert filter_.process(bad_sample, now_monotonic=0.0) is None
+    assert filter_.process(good_sample, now_monotonic=0.1) is not None
+    assert filter_.process(bad_sample, now_monotonic=1.1) is None
+
+    # Bad samples must not change the rate-limit clock or the last valid value.
+    assert filter_.process(good_sample, now_monotonic=1.15) is None
+    state.lift_height_mm = 20.0
+    recovered = filter_.process(extract_robot_telemetry(state), now_monotonic=1.2)
+    assert recovered is not None and recovered.lift_height_mm == 20.0
+
+
+def test_telemetry_filter_skips_nonfinite_values_without_quantization() -> None:
+    filter_ = TelemetryFilter(lift_quantum_mm=0.0)
+    good = RobotTelemetry(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    bad = RobotTelemetry(0.0, 0.0, 0.0, math.nan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    assert filter_.process(good, now_monotonic=0.0) == good
+    assert filter_.process(bad, now_monotonic=1.0) is None
+    assert filter_.process(good, now_monotonic=2.0) is None
