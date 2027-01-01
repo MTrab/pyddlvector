@@ -25,6 +25,7 @@ from .navmap import (
     iter_nav_map_frames,
     nav_map_robot_pose_from_state,
 )
+from .photos import delete_photo, fetch_photo_ids
 from .provisioning import (
     authenticate_robot_guid,
     fetch_cert_for_official_serial,
@@ -57,6 +58,7 @@ __all__ = [
     "NavMapFrame",
     "NavMapRobotPose",
     "describe_robot_activity",
+    "delete_photo",
     "VectorAuthenticationError",
     "VectorConfigurationError",
     "VectorConnectionError",
@@ -75,6 +77,7 @@ __all__ = [
     "nav_map_robot_pose_from_state",
     "fetch_official_session_token",
     "fetch_lifetime_statistics",
+    "fetch_photo_ids",
     "fetch_eye_color",
     "fetch_master_volume",
     "fetch_robot_preferences",

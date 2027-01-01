@@ -145,6 +145,24 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+### Photos
+
+List IDs without downloading image data; the length of the result is the photo
+count. Delete a photo by its ID from that list.
+
+```python
+from pyddlvector import delete_photo, fetch_photo_ids
+
+photo_ids = await fetch_photo_ids(client)
+print(len(photo_ids))
+
+# Deletes the selected photo permanently from the robot.
+# await delete_photo(client, photo_ids[0])
+```
+
+Both helpers have a finite timeout (10 seconds by default) and raise a
+`VectorError` on an unsuccessful RPC, including when a deletion is not confirmed.
+
 ### Named RPC helpers
 
 `client.api` provides one helper per RPC in the bundled service. Helper names,
