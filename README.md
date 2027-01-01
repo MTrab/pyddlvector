@@ -342,3 +342,19 @@ pre-commit run --all-files
 
 - mDNS hostnames (for example `*.local`) may fail in some containerized environments.
 - Prefer direct IPs for `wirepod_url` when mDNS resolution is unreliable.
+
+### Audio playback
+
+`play_audio(client, audio, volume=50, timeout=65.0)` plays user-provided WAV
+bytes on the robot. WAV must be uncompressed mono 16-bit PCM, 8000–16025 Hz,
+nonempty, at most 60 seconds and at most 2,000,000 bytes. Volume is an
+integer from 0 to 100. The timeout covers control acquisition and playback
+(up to 120 seconds), with bounded cancellation and control-release cleanup.
+Only a robot playback-complete response indicates success.
+
+Playback requires behavior control (as in the [reference SDK](https://github.com/kercre123/wirepod-vector-python-sdk/blob/master/anki_vector/audio.py)).
+Concurrent behavior commands are rejected; stream errors, control loss,
+timeouts and buffer overruns stop the operation without retrying. Cancellation
+is best-effort: if connectivity is lost, the robot may not receive the cancel.
+Use locally sourced audio you have permission to play. No file paths or URLs
+are accepted by this helper.

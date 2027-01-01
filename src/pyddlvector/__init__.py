@@ -4,6 +4,7 @@ from importlib import import_module
 from typing import Any
 
 from .activity import RobotActivityTracker, describe_robot_activity
+from .audio import MAX_AUDIO_BYTES, MAX_AUDIO_DURATION_SECONDS, play_audio
 from .camera import CameraFrame, extract_camera_frame
 from .client import VectorClient
 from .config import RobotConfig, SdkConfigStore
@@ -62,6 +63,9 @@ __all__ = [
     "VectorClient",
     "VectorFleet",
     "CameraFrame",
+    "MAX_AUDIO_BYTES",
+    "MAX_AUDIO_DURATION_SECONDS",
+    "play_audio",
     "NavMapFrame",
     "NavMapRobotPose",
     "describe_robot_activity",
