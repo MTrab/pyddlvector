@@ -110,12 +110,18 @@ async def iter_nav_map_frames(
 
     request = protocol.NavMapFeedRequest(frequency=frequency)
     reconnect_attempts = 0
+    loop = asyncio.get_running_loop()
     while True:
         stream = client.stub.NavMapFeed(request)
         reason: Exception = VectorConnectionError("Robot closed NavMapFeed")
         try:
+            deadline = loop.time() + read_timeout
             while True:
-                response = await asyncio.wait_for(stream.read(), timeout=read_timeout)
+                # Invalid/partial replies must not extend the usable-frame deadline.
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError
+                response = await asyncio.wait_for(stream.read(), timeout=remaining)
                 if response is grpc.aio.EOF or response is None:
                     break
 
@@ -130,8 +136,10 @@ async def iter_nav_map_frames(
                 if frame is not None:
                     reconnect_attempts = 0
                     yield frame
+                    # Do not charge the consumer's processing time to the stream.
+                    deadline = loop.time() + read_timeout
         except TimeoutError:
-            reason = VectorTimeoutError("Robot stopped sending NavMapFeed responses")
+            reason = VectorTimeoutError("Robot stopped sending usable NavMapFeed frames")
         except grpc.aio.AioRpcError as err:
             if err.code() not in _RECOVERABLE_STREAM_ERRORS:
                 raise
@@ -389,7 +397,7 @@ def _overlay_nav_pose_marker(
 
     _draw_disc(rgb, side, px, py, radius + 1, outline_color)
     _draw_disc(rgb, side, px, py, radius, core_color)
-    if not draw_heading_arrow or pose.yaw_rad is None:
+    if not draw_heading_arrow or pose.yaw_rad is None or not math.isfinite(pose.yaw_rad):
         return
 
     ring_radius = radius + 1

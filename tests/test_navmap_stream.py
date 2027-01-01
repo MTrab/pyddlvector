@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import grpc
 import pytest
 
-from pyddlvector.exceptions import VectorConnectionError
+from pyddlvector.exceptions import VectorConnectionError, VectorTimeoutError
 from pyddlvector.navmap import iter_nav_map_frames
 
 
@@ -122,3 +122,51 @@ async def test_iter_nav_map_frames_stops_after_reconnect_limit() -> None:
         await anext(frames)
 
     assert client.stub.calls == 3
+
+
+class InvalidNavMapStream(FakeNavMapStream):
+    def __init__(self) -> None:
+        super().__init__([])
+        self.cancelled = False
+
+    async def read(self) -> object:
+        await asyncio.sleep(0)
+        response = _response(99)
+        response.quad_infos = []
+        return response
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+@pytest.mark.asyncio
+async def test_iter_nav_map_frames_reconnects_after_unusable_responses() -> None:
+    invalid = InvalidNavMapStream()
+    client = FakeClient([invalid, FakeNavMapStream([_response(23)])])
+    frames = iter_nav_map_frames(client, read_timeout=0.02, reconnect_delay=0.0)
+
+    try:
+        frame = await asyncio.wait_for(anext(frames), timeout=1.0)
+        assert frame.origin_id == 23
+        assert client.stub.calls == 2
+        assert invalid.cancelled
+    finally:
+        await frames.aclose()
+
+
+@pytest.mark.asyncio
+async def test_iter_nav_map_frames_exhausts_retries_on_unusable_responses() -> None:
+    streams = [InvalidNavMapStream() for _ in range(3)]
+    frames = iter_nav_map_frames(
+        FakeClient(streams),
+        read_timeout=0.02,
+        reconnect_delay=0.0,
+        max_reconnect_attempts=2,
+    )
+
+    try:
+        with pytest.raises(VectorTimeoutError, match="NavMapFeed"):
+            await asyncio.wait_for(anext(frames), timeout=1.0)
+        assert all(stream.cancelled for stream in streams)
+    finally:
+        await frames.aclose()
