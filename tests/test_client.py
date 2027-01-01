@@ -1418,3 +1418,280 @@ async def test_enrollment_serializes_mutations(face_client):
     assert results[0] is None
     assert isinstance(results[1], VectorProtocolError)
     assert all(call[0] not in ("prepare", "enroll") for call in face_client.stub.calls)
+
+
+# External audio playback uses only generated silent PCM in these tests.
+def _silent_wav(*, rate=8000, frames=32, channels=1, width=2):
+    import io
+    import wave
+
+    with io.BytesIO() as data:
+        with wave.open(data, "wb") as writer:
+            writer.setparams((channels, width, rate, frames, "NONE", "not compressed"))
+            writer.writeframes(b"\x00" * frames * channels * width)
+        return data.getvalue()
+
+
+class _AudioControl:
+    def __init__(self):
+        self.writes = []
+        self.queue = asyncio.Queue()
+        self.closed = False
+        self.grant = True
+
+    async def write(self, request):
+        kind = request.WhichOneof("request_type")
+        self.writes.append(kind)
+        if kind == "control_request" and self.grant:
+            self.queue.put_nowait(
+                protocol.BehaviorControlResponse(
+                    control_granted_response=protocol.ControlGrantedResponse()
+                )
+            )
+
+    async def read(self):
+        return await self.queue.get()
+
+    async def done_writing(self):
+        pass
+
+    def done(self):
+        return self.closed
+
+    def cancel(self):
+        self.closed = True
+
+
+class _AudioStream:
+    def __init__(self):
+        self.writes = []
+        self.queue = asyncio.Queue()
+        self.started = asyncio.Event()
+        self.closed = False
+        self.result = "audio_stream_playback_complete"
+        self.fail_write = False
+
+    async def write(self, request):
+        kind = request.WhichOneof("audio_request_type")
+        self.writes.append(request)
+        if kind == "audio_stream_prepare":
+            self.started.set()
+            if self.fail_write:
+                raise FakeInternalRpcError()
+            if self.result == "audio_stream_buffer_overrun":
+                self.queue.put_nowait(
+                    protocol.ExternalAudioStreamResponse(
+                        audio_stream_buffer_overrun=protocol.ExternalAudioStreamBufferOverrun()
+                    )
+                )
+        if kind == "audio_stream_complete":
+            if self.result == "audio_stream_playback_complete":
+                self.queue.put_nowait(
+                    protocol.ExternalAudioStreamResponse(
+                        audio_stream_playback_complete=protocol.ExternalAudioStreamPlaybackComplete()
+                    )
+                )
+            elif self.result == "audio_stream_playback_failyer":
+                self.queue.put_nowait(
+                    protocol.ExternalAudioStreamResponse(
+                        audio_stream_playback_failyer=protocol.ExternalAudioStreamPlaybackFailure()
+                    )
+                )
+            elif self.result == "eof":
+                self.queue.put_nowait(grpc.aio.EOF)
+
+    async def read(self):
+        return await self.queue.get()
+
+    async def done_writing(self):
+        pass
+
+    def done(self):
+        return self.closed
+
+    def cancel(self):
+        self.closed = True
+
+
+class _AudioStub(FakeStub):
+    def __init__(self):
+        super().__init__()
+        self.control = _AudioControl()
+        self.audio = _AudioStream()
+        self.audio_calls = 0
+
+    def BehaviorControl(self):
+        return self.control
+
+    def ExternalAudioStreamPlayback(self):
+        self.audio_calls += 1
+        return self.audio
+
+
+@pytest.fixture
+async def audio_client(monkeypatch, robot_config):
+    _patch_grpc(monkeypatch, FakeChannel())
+    stub = _AudioStub()
+    client = VectorClient(robot_config, stub_factory=lambda channel: stub)
+    await client.connect()
+    return client, stub
+
+
+@pytest.mark.parametrize("rate", [8000, 16000, 16025])
+async def test_play_audio_chunking_and_control(audio_client, rate):
+    from pyddlvector import play_audio
+
+    client, stub = audio_client
+    await play_audio(client, _silent_wav(rate=rate, frames=1050), volume=23)
+    writes = stub.audio.writes
+    assert [r.WhichOneof("audio_request_type") for r in writes] == [
+        "audio_stream_prepare",
+        "audio_stream_chunk",
+        "audio_stream_chunk",
+        "audio_stream_chunk",
+        "audio_stream_complete",
+    ]
+    assert writes[0].audio_stream_prepare.audio_frame_rate == rate
+    assert writes[0].audio_stream_prepare.audio_volume == 23
+    assert [r.audio_stream_chunk.audio_chunk_size_bytes for r in writes[1:-1]] == [1024, 1024, 52]
+    assert (
+        b"".join(r.audio_stream_chunk.audio_chunk_samples for r in writes[1:-1]) == b"\x00" * 2100
+    )
+    assert stub.audio.closed and stub.control.closed
+    assert stub.control.writes == ["control_request", "control_release"]
+
+
+@pytest.mark.parametrize(
+    "audio",
+    [
+        b"invalid",
+        b"",
+        _silent_wav(rate=7999),
+        _silent_wav(rate=16026),
+        _silent_wav(channels=2),
+        _silent_wav(width=1),
+        _silent_wav(frames=0),
+        _silent_wav()[:-2],
+        _silent_wav(frames=480001),
+        b"\x00" * 2_000_001,
+    ],
+)
+async def test_play_audio_rejects_bad_wav(audio_client, audio):
+    from pyddlvector import play_audio
+
+    client, stub = audio_client
+    with pytest.raises(VectorProtocolError):
+        await play_audio(client, audio)
+    assert not stub.control.writes
+    assert stub.audio_calls == 0
+
+
+@pytest.mark.parametrize("volume", [-1, 101, 2.5, True])
+async def test_play_audio_invalid_volume(audio_client, volume):
+    from pyddlvector import play_audio
+
+    client, stub = audio_client
+    with pytest.raises(VectorProtocolError, match="volume"):
+        await play_audio(client, _silent_wav(), volume=volume)
+    assert not stub.control.writes
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 121, float("nan"), True])
+async def test_play_audio_invalid_timeout(audio_client, timeout):
+    from pyddlvector import play_audio
+
+    client, stub = audio_client
+    with pytest.raises(VectorProtocolError, match="timeout"):
+        await play_audio(client, _silent_wav(), timeout=timeout)
+    assert not stub.control.writes
+
+
+@pytest.mark.parametrize(
+    ("result", "error", "match"),
+    [
+        ("audio_stream_buffer_overrun", VectorProtocolError, "overrun"),
+        ("audio_stream_playback_failyer", VectorProtocolError, "failure"),
+        ("eof", VectorConnectionError, "before playback completed"),
+    ],
+)
+async def test_play_audio_robot_failure(audio_client, result, error, match):
+    from pyddlvector import play_audio
+
+    client, stub = audio_client
+    stub.audio.result = result
+    with pytest.raises(error, match=match):
+        await play_audio(client, _silent_wav(frames=2500))
+    assert stub.audio.writes[-1].WhichOneof("audio_request_type") == "audio_stream_cancel"
+    assert stub.control.writes == ["control_request", "control_release"]
+    assert stub.audio.closed and stub.control.closed
+
+
+async def test_play_audio_transport_failure(audio_client):
+    from pyddlvector import play_audio
+
+    client, stub = audio_client
+    stub.audio.fail_write = True
+    with pytest.raises(VectorRPCError, match="ExternalAudioStreamPlayback"):
+        await play_audio(client, _silent_wav())
+    assert stub.audio.closed and stub.control.closed
+    assert stub.control.writes[-1] == "control_release"
+
+
+async def test_play_audio_timeout_and_missing_completion(audio_client):
+    from pyddlvector import play_audio
+
+    client, stub = audio_client
+    stub.audio.result = "none"
+    with pytest.raises(VectorTimeoutError, match="playing robot audio"):
+        await play_audio(client, _silent_wav(), timeout=0.02)
+    assert stub.audio.writes[-1].WhichOneof("audio_request_type") == "audio_stream_cancel"
+    assert stub.audio.closed and stub.control.closed
+
+
+async def test_play_audio_control_grant_timeout(audio_client):
+    from pyddlvector import play_audio
+
+    client, stub = audio_client
+    stub.control.grant = False
+    with pytest.raises(VectorTimeoutError):
+        await play_audio(client, _silent_wav(), timeout=0.02)
+    assert stub.audio_calls == 0
+    assert stub.control.writes == ["control_request", "control_release"]
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "revoke", "eof"])
+async def test_play_audio_interruption(audio_client, outcome):
+    from pyddlvector import play_audio
+
+    client, stub = audio_client
+    stub.audio.result = "none"
+    playback = asyncio.create_task(play_audio(client, _silent_wav(frames=8000)))
+    await stub.audio.started.wait()
+    with pytest.raises(VectorProtocolError, match="active behavior command"):
+        await play_audio(client, _silent_wav())
+    if outcome == "cancel":
+        playback.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await playback
+    elif outcome == "revoke":
+        stub.control.queue.put_nowait(
+            protocol.BehaviorControlResponse(control_lost_event=protocol.ControlLostResponse())
+        )
+        with pytest.raises(VectorProtocolError, match="revoked"):
+            await playback
+    else:
+        stub.control.queue.put_nowait(grpc.aio.EOF)
+        with pytest.raises(VectorConnectionError):
+            await playback
+    assert stub.audio.writes[-1].WhichOneof("audio_request_type") == "audio_stream_cancel"
+    assert stub.control.writes[-1] == "control_release"
+    assert stub.audio.closed and stub.control.closed
+
+
+async def test_play_audio_paces_chunks(audio_client):
+    from pyddlvector import play_audio
+
+    client, stub = audio_client
+    start = asyncio.get_running_loop().time()
+    await play_audio(client, _silent_wav(frames=4000))
+    assert asyncio.get_running_loop().time() - start >= 0.24
