@@ -185,6 +185,36 @@ async with client.api.open_behavior_control() as control:
             break
 ```
 
+### Bounded manual motor control
+
+For manual control, use the bounded helpers rather than sending raw motor
+RPCs that can leave a speed command active:
+
+```python
+await client.drive_wheels_for(left_wheel_mmps=25, right_wheel_mmps=25, duration=0.25)
+await client.stop_motors()
+```
+
+`drive_wheels_for` accepts wheel speeds from -50 to 50 mm/s, using 200
+mm/s² acceleration. `move_head_for` and `move_lift_for` accept angular
+speeds from -1 to 1 rad/s. Durations and RPC timeouts must each be between
+0.05 and 1 second. A pulse uses default behavior control and starts its
+duration deadline when dispatching the motor RPC, not when the robot
+acknowledges it. An overdue acknowledgement or loss of control triggers
+cleanup immediately. Cleanup attempts `StopAllMotors` before releasing
+control. Competing pulses are
+rejected. If a stop is not acknowledged, new pulses on the client are
+blocked until an explicit `stop_motors` call is acknowledged. Cancel and
+await an active pulse before calling `stop_motors`; the pulse's own cleanup
+attempts a stop. The explicit stop helper only operates while behavior
+control is idle and prevents a new pulse from starting until it returns.
+
+**Physical safety:** supervise every movement, use a clear flat floor away
+from edges, pets and obstacles, and keep the robot within reach. These are
+network commands, not a physical emergency stop. An acknowledgement does
+not verify the motors actually stopped, and a lost connection may prevent
+delivery of the stop request. Check the robot immediately if a stop fails.
+
 ## Quickstart: Runtime Provisioning
 
 ```python
