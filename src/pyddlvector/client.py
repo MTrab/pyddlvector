@@ -310,12 +310,17 @@ class VectorClient(Generic[StubT]):
                     )
                     await _wait_for_control(stream, granted=True)
 
+                loss = asyncio.create_task(_wait_for_control(stream, granted=False))
+                await asyncio.sleep(0)
+                if loss.done():
+                    await loss
+                    raise VectorProtocolError("Robot revoked behavior control")
+
                 command = asyncio.create_task(
                     self._call_unary(method, method_name, request, timeout)
                 )
-                loss = asyncio.create_task(_wait_for_control(stream, granted=False))
                 done, _ = await asyncio.wait((command, loss), return_when=asyncio.FIRST_COMPLETED)
-                if command not in done:
+                if loss in done:
                     await loss
                     raise VectorProtocolError("Robot revoked behavior control")
                 response = await command
@@ -343,9 +348,11 @@ class VectorClient(Generic[StubT]):
                                     await asyncio.wait((loss,))
                 finally:
                     stream.cancel()
-                    if command is not None and loss is not None:
-                        loss.cancel()
-                        await asyncio.gather(command, loss, return_exceptions=True)
+                    tasks = [task for task in (command, loss) if task is not None]
+                    for task in tasks:
+                        task.cancel()
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
 
     @property
     def motor_stop_unacknowledged(self) -> bool:
