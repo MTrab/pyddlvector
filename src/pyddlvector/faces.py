@@ -152,11 +152,26 @@ async def delete_enrolled_face(
 
 async def _cancel_enrollment(client: VectorClient[Any]) -> None:
     # Best-effort cleanup, including after a lost response. No retry.
-    with suppress(VectorError, TimeoutError):
-        async with asyncio.timeout(_CANCEL_TIMEOUT):
-            await _response(
-                client.api.cancel_face_enrollment(timeout=_CANCEL_TIMEOUT), "CancelFaceEnrollment"
-            )
+    async def cancel() -> None:
+        with suppress(VectorError, TimeoutError):
+            async with asyncio.timeout(_CANCEL_TIMEOUT):
+                await _response(
+                    client.api.cancel_face_enrollment(timeout=_CANCEL_TIMEOUT),
+                    "CancelFaceEnrollment",
+                )
+
+    # Keep the face mutation lock until the bounded cancellation attempt
+    # finishes, including if the caller is cancelled again.
+    cleanup = asyncio.create_task(cancel())
+    cancelled = False
+    while not cleanup.done():
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            cancelled = True
+    cleanup.result()
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 async def enroll_face(client: VectorClient[Any], name: str, *, timeout: float = 60.0) -> None:
